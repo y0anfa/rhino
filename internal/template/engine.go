@@ -1,9 +1,12 @@
 package template
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -151,7 +154,7 @@ func (c *Context) resolve(expr string) (string, bool) {
 }
 
 func (c *Context) resolveTaskExpr(expr string) (string, bool) {
-	// expr is like "TASKNAME.output" or "TASKNAME.metadata.KEY"
+	// expr is like "TASKNAME.output", "TASKNAME.metadata.KEY" or "TASKNAME.json.PATH"
 	parts := strings.SplitN(expr, ".", 2)
 	if len(parts) < 2 {
 		return "", false
@@ -173,9 +176,92 @@ func (c *Context) resolveTaskExpr(expr string) (string, bool) {
 			return val, true
 		}
 		return "", true
+	case strings.HasPrefix(field, "json."):
+		val, err := jsonValue(result.Output, field[5:])
+		return val, err == nil
 	}
 
 	return "", false
+}
+
+// Lookup returns the value of a single expression, such as "task.NAME.json.PATH".
+// Unlike Resolve it reports why there is no value, also for a metadata key that is
+// not set. Its errors are logged, so they never contain task output.
+func (c *Context) Lookup(expr string) (string, error) {
+	if taskExpr, ok := strings.CutPrefix(expr, "task."); ok {
+		taskName, field, _ := strings.Cut(taskExpr, ".")
+		result, ok := c.taskResult(taskName)
+		if !ok || result == nil {
+			return "", fmt.Errorf("task '%s' has no result: it failed, was skipped, or did not run yet", taskName)
+		}
+		if path, ok := strings.CutPrefix(field, "json."); ok {
+			val, err := jsonValue(result.Output, path)
+			if err != nil {
+				return "", fmt.Errorf("task '%s': %w", taskName, err)
+			}
+			return val, nil
+		}
+		if key, ok := strings.CutPrefix(field, "metadata."); ok {
+			if _, ok := result.Metadata[key]; !ok {
+				return "", fmt.Errorf("task '%s' has no metadata '%s'", taskName, key)
+			}
+		}
+	}
+
+	val, ok := c.resolve(expr)
+	if !ok {
+		return "", fmt.Errorf("cannot resolve '%s'", expr)
+	}
+	return val, nil
+}
+
+// jsonValue returns the value at path, a dot-separated list of object keys and
+// array indexes, in a JSON document. Values stay raw until the end, so numbers
+// and the key order of objects come out as they were written. Its errors leave
+// out those of the json package, which quote the document.
+func jsonValue(doc, path string) (string, error) {
+	if !json.Valid([]byte(doc)) {
+		return "", fmt.Errorf("the output is not valid JSON")
+	}
+
+	value := json.RawMessage(strings.TrimSpace(doc))
+	for _, key := range strings.Split(path, ".") {
+		var next json.RawMessage
+		found := false
+		switch value[0] {
+		case '{':
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(value, &object); err == nil {
+				next, found = object[key]
+			}
+		case '[':
+			var array []json.RawMessage
+			i, err := strconv.ParseUint(key, 10, 64)
+			if err == nil && json.Unmarshal(value, &array) == nil && i < uint64(len(array)) {
+				next, found = array[i], true
+			}
+		}
+		if !found {
+			return "", fmt.Errorf("the output has no JSON value at '%s'", path)
+		}
+		value = next
+	}
+
+	switch value[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(value, &s); err != nil {
+			return "", fmt.Errorf("the JSON value at '%s' is not a valid string", path)
+		}
+		return s, nil
+	case 'n': // null is empty, as it is for inputs
+		return "", nil
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, value); err != nil {
+		return "", fmt.Errorf("the JSON value at '%s' is not valid", path)
+	}
+	return compact.String(), nil
 }
 
 // ResolveParams returns a copy of params with template expressions expanded. It
