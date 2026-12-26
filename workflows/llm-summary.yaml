@@ -1,0 +1,32 @@
+name: llm-summary
+description: Demonstrates summarising the output of a shell step with a language model
+settings:
+    max-tries: 2
+    timeout: "10s"
+    retry-backoff: exponential
+    retry-base-delay: "2s"
+trigger:
+    name: manual-trigger
+    type: manual
+inputs:
+    file:
+        description: Text file to summarise
+        default: README.md
+tasks:
+  - name: read
+    provider: shell
+    params:
+        command: "cat"
+        args: ["{{input.file}}"]
+  - name: summarise
+    description: Needs ANTHROPIC_API_KEY in the environment
+    timeout: "2m"
+    provider: llm
+    params:
+        api: anthropic
+        model: claude-haiku-5-5
+        system: "You summarise documents for busy engineers."
+        prompt: "Summarise this document in three sentences:\n\n{{task.read.output}}"
+order:
+  - [read]
+  - [summarise]
