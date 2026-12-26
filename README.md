@@ -166,7 +166,26 @@ Every run and every task execution is recorded in `~/.rhino/history.db`:
 ## Dashboard and API
 
 `./rhino dashboard` serves a web UI on port 9090 (use `--port` to change it)
-with a JSON API:
+with a JSON API.
+
+It listens on `127.0.0.1` only. Earlier versions listened on every network
+interface; to reach the dashboard from another machine, pass the address to
+listen on:
+
+```bash
+./rhino dashboard --host 0.0.0.0        # every interface
+./rhino dashboard --host 192.168.1.10   # one address
+```
+
+**There is no authentication.** Anyone who can reach the dashboard can read the
+run history and start workflows, including ones that run shell commands, so only
+use `--host` on a network you trust.
+
+Requests that browsers send from other sites to start a run are rejected with
+`403`. On a loopback address, so are requests whose `Host` header is not
+`localhost` or a loopback address, which matters if you put a proxy in front.
+
+The API:
 
 | Endpoint | Description |
 |----------|-------------|

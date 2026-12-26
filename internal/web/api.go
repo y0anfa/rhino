@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,14 +22,19 @@ import (
 
 type Server struct {
 	httpServer *http.Server
+	host       string
 	startTime  time.Time
 }
 
-func NewServer(port int) *Server {
+// NewServer creates a dashboard server listening on host and port. The API has
+// no authentication, so host should be a loopback address unless the network is
+// trusted.
+func NewServer(host string, port int) *Server {
 	s := &Server{
 		httpServer: &http.Server{
-			Addr: fmt.Sprintf(":%d", port),
+			Addr: net.JoinHostPort(host, strconv.Itoa(port)),
 		},
+		host:      host,
 		startTime: time.Now(),
 	}
 	s.httpServer.Handler = s.Handler()
@@ -43,13 +51,59 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/runs/", s.handleRunDetail)
 	mux.HandleFunc("/api/health", s.handleHealth)
 	mux.HandleFunc("/", s.handleDashboard)
-	return mux
+
+	// Any web page can send requests to the dashboard through the user's
+	// browser, so state-changing ones must come from the dashboard itself.
+	protection := http.NewCrossOriginProtection()
+	protection.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonError(w, "cross-origin request rejected", http.StatusForbidden)
+	}))
+	handler := protection.Handler(mux)
+
+	if isLoopback(s.host) {
+		handler = requireLoopbackHost(handler)
+	}
+	return handler
 }
 
+// requireLoopbackHost rejects requests addressed to any other name. With DNS
+// rebinding, a web page points its own domain at 127.0.0.1 and so becomes
+// same-origin with the dashboard; the Host header still gives it away.
+func requireLoopbackHost(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Parse as a URL authority, which handles ports and IPv6 brackets.
+		u := url.URL{Host: r.Host}
+		if !isLoopback(u.Hostname()) {
+			jsonError(w, fmt.Sprintf("host '%s' not allowed", r.Host), http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// isLoopback reports whether host is localhost or a loopback IP address.
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// Start binds the address and serves in the background. It returns an error if
+// the address cannot be bound.
 func (s *Server) Start() error {
 	logger.Info("starting web dashboard", zap.String("addr", s.httpServer.Addr))
+	ln, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to bind dashboard address: %w", err)
+	}
+	if !isLoopback(s.host) {
+		logger.Warn("dashboard is not bound to a loopback address and has no authentication: anyone who can reach it can run workflows",
+			zap.String("addr", ln.Addr().String()))
+	}
 	go func() {
-		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := s.httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
 			logger.Error("web dashboard error", zap.Error(err))
 		}
 	}()
@@ -99,6 +153,12 @@ func (s *Server) handleWorkflowDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := parts[0]
+	// Splitting on "/" keeps encoded slashes out of the name, but a backslash
+	// is a path separator too on Windows.
+	if strings.Contains(name, `\`) {
+		jsonError(w, fmt.Sprintf("invalid workflow name '%s'", name), http.StatusBadRequest)
+		return
+	}
 
 	wf, err := models.LoadWorkflow(name)
 	if err != nil {
