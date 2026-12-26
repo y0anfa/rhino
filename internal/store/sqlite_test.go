@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -227,4 +228,25 @@ func TestMigrate_AddsInputsColumnToOldSchema(t *testing.T) {
 	if err != nil || got.Inputs["a"] != "b" {
 		t.Errorf("migrated column does not hold inputs: %v, %v", got, err)
 	}
+}
+
+// Runs that finish at the same moment must all get their final status recorded.
+func TestConcurrentWrites(t *testing.T) {
+	s := testStore(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			run := &WorkflowRun{ID: id, WorkflowName: "wf", Status: RunStatusRunning, StartedAt: time.Now()}
+			if err := s.SaveRun(run); err != nil {
+				t.Errorf("SaveRun failed: %v", err)
+			}
+			run.Status = RunStatusFailed
+			if err := s.UpdateRun(run); err != nil {
+				t.Errorf("UpdateRun failed: %v", err)
+			}
+		}(fmt.Sprintf("run-%d", i))
+	}
+	wg.Wait()
 }

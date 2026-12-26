@@ -89,7 +89,8 @@ func (p *ApprovalProvider) Run(ctx context.Context, args map[string]interface{})
 		os.Remove(filepath.Join(dir, id+decisionSuffix))
 	}()
 
-	fmt.Printf("\n  [APPROVAL REQUIRED] %s\n  Approve with: rhino approve %s\n  Reject with:  rhino reject %s\n\n", message, id, id)
+	// Stderr, because `rhino mcp` reserves stdout for protocol messages.
+	fmt.Fprintf(os.Stderr, "\n  [APPROVAL REQUIRED] %s\n  Approve with: rhino approve %s\n  Reject with:  rhino reject %s\n\n", message, id, id)
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
