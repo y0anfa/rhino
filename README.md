@@ -153,6 +153,11 @@ Params and notification messages can reference `{{task.NAME.output}}`,
 `{{workflow.error}}`. Shell tasks expose `exit_code` as metadata, and a failed
 command's stderr is included in the task error.
 
+The values of the secrets a run uses are replaced by `***` in its history (task
+output, errors, and inputs), its log lines, `{{workflow.error}}`, and the error it
+reports, also when they are URL-escaped. Values shorter than 4 characters are not
+masked, because that would garble unrelated text.
+
 ## Calling a language model
 
 The `llm` provider sends one prompt to a model and returns the answer as the

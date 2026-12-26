@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/y0anfa/rhino/internal/secrets"
 )
 
 // maxStderrInError caps how much of a failed command's stderr is attached to
@@ -92,7 +94,8 @@ func (p *ShellProvider) Run(ctx context.Context, args map[string]interface{}) (*
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("%w (%v)", ctxErr, runErr)
 		}
-		msg := strings.TrimSpace(stderr.String())
+		// Masked before the cut below, which could leave part of a secret.
+		msg := secrets.MaskerFromContext(ctx).Mask(strings.TrimSpace(stderr.String()))
 		if len(msg) > maxStderrInError {
 			msg = msg[:maxStderrInError] + "..."
 		}
