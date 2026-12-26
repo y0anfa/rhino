@@ -25,10 +25,12 @@ func TestContext_ConcurrentUse(t *testing.T) {
 		}(i)
 		go func(i int) {
 			defer wg.Done()
-			ResolveParams(map[string]interface{}{
+			if _, err := ResolveParams(map[string]interface{}{
 				"a": fmt.Sprintf("{{task.task%d.output}}", i),
 				"b": fmt.Sprintf("{{task.task%d.metadata.k}}", i),
-			}, ctx)
+			}, ctx); err != nil {
+				t.Error(err)
+			}
 		}(i)
 	}
 	wg.Wait()
