@@ -277,6 +277,9 @@ func (w *Workflow) Validate() error {
 			}
 		}
 	}
+	if err := w.validateConditionRefs(); err != nil {
+		return fmt.Errorf("workflow validation failed: %w", err)
+	}
 	return nil
 }
 
@@ -562,15 +565,17 @@ func (w *Workflow) retryDelay(attempt int) time.Duration {
 // conditionStatusRef matches "{{task.NAME.status}}" references inside a condition.
 var conditionStatusRef = regexp.MustCompile(`\{\{\s*task\.([^.\s}]+)\.status\s*\}\}`)
 
-// validateCondition accepts "", "always", "never", or a single comparison of a
-// task status reference: "{{task.X.status}} == success" / "!= failed".
+// validateCondition accepts "", "always", "never", a single comparison of a task
+// status reference: "{{task.X.status}} == success" / "!= failed", or a
+// valueCondition.
 func validateCondition(cond string) error {
 	cond = strings.TrimSpace(cond)
 	if cond == "" || cond == "always" || cond == "never" {
 		return nil
 	}
 	if !conditionStatusRef.MatchString(cond) {
-		return fmt.Errorf("invalid condition '%s': expected always, never, or a {{task.NAME.status}} comparison", cond)
+		_, err := parseValueCondition(cond)
+		return err
 	}
 	op := "=="
 	if strings.Contains(cond, "!=") {
@@ -615,6 +620,140 @@ func (w *Workflow) evaluateCondition(t *Task, taskStatuses map[string]string) bo
 	}
 
 	return true
+}
+
+// valueCondition compares a task's output, metadata or JSON value, or an input,
+// with a literal: "{{task.X.json.severity}} == high".
+type valueCondition struct {
+	expr    string // the reference without its braces
+	task    string // the task expr refers to, if any
+	input   string // the input expr refers to, if any
+	negate  bool
+	literal string
+}
+
+var valueConditionRe = regexp.MustCompile(`(?s)^\{\{([^}]+)\}\}\s*(==|!=)(.*)$`)
+
+func isValueCondition(cond string) bool {
+	cond = strings.TrimSpace(cond)
+	return cond != "" && cond != "always" && cond != "never" && !conditionStatusRef.MatchString(cond)
+}
+
+func parseValueCondition(cond string) (*valueCondition, error) {
+	cond = strings.TrimSpace(cond)
+	m := valueConditionRe.FindStringSubmatch(cond)
+	if m == nil {
+		return nil, fmt.Errorf("invalid condition '%s': expected always, never, or '{{REFERENCE}} == <literal>' (or !=)", cond)
+	}
+
+	c := &valueCondition{expr: strings.TrimSpace(m[1]), negate: m[2] == "!="}
+	valid := false
+	if ref, ok := strings.CutPrefix(c.expr, "input."); ok {
+		c.input = ref
+		valid = ref != ""
+	} else if ref, ok := strings.CutPrefix(c.expr, "task."); ok {
+		name, field, _ := strings.Cut(ref, ".")
+		c.task = name
+		kind, arg, _ := strings.Cut(field, ".")
+		switch kind {
+		case "output":
+			valid = field == "output"
+		case "metadata":
+			valid = arg != ""
+		case "json":
+			valid = !slices.Contains(strings.Split(arg, "."), "")
+		}
+		valid = valid && name != ""
+	}
+	if !valid {
+		return nil, fmt.Errorf("invalid condition '%s': the left side must be {{task.NAME.status}}, {{task.NAME.output}}, {{task.NAME.metadata.KEY}}, {{task.NAME.json.PATH}}, or {{input.NAME}}", cond)
+	}
+
+	var err error
+	if c.literal, err = parseConditionLiteral(m[3]); err != nil {
+		return nil, fmt.Errorf("invalid condition '%s': %w", cond, err)
+	}
+	return c, nil
+}
+
+// parseConditionLiteral requires quotes around anything but a plain word, so that
+// "high or critical" is an error rather than a comparison that is never true.
+func parseConditionLiteral(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", errors.New(`the right side is missing (use "" for an empty value)`)
+	}
+	if strings.Contains(s, "{{") {
+		return "", errors.New("the right side must be a literal, not a template")
+	}
+	if quote := s[:1]; quote == `"` || quote == "'" {
+		literal, closed := strings.CutSuffix(s[1:], quote)
+		if !closed || strings.Contains(literal, quote) {
+			return "", errors.New("the right side must be a single literal with matching quotes")
+		}
+		return literal, nil
+	}
+	if strings.ContainsAny(s, " \t\r\n\"'") || strings.HasPrefix(s, "=") || strings.Contains(s, "==") || strings.Contains(s, "!=") {
+		return "", errors.New("only one comparison is supported, and a literal with spaces, quotes, or operators must be quoted")
+	}
+	return s, nil
+}
+
+// validateConditionRefs checks that value conditions refer to declared inputs and
+// to tasks that have finished by the time the condition is evaluated. It needs the
+// final order.
+func (w *Workflow) validateConditionRefs() error {
+	groups := make(map[string]int, len(w.Tasks))
+	for i, group := range w.Order {
+		for _, name := range group {
+			groups[name] = i
+		}
+	}
+
+	for _, t := range w.Tasks {
+		if !isValueCondition(t.Condition) {
+			continue
+		}
+		cond, err := parseValueCondition(t.Condition)
+		if err != nil {
+			return fmt.Errorf("task '%s': %w", t.Name, err)
+		}
+		if cond.input != "" {
+			if _, ok := w.Inputs[cond.input]; !ok {
+				return fmt.Errorf("task '%s' condition references undeclared input '%s'", t.Name, cond.input)
+			}
+			continue
+		}
+		group, ok := groups[cond.task]
+		if !ok {
+			return fmt.Errorf("task '%s' condition references unknown task '%s'", t.Name, cond.task)
+		}
+		if group >= groups[t.Name] {
+			return fmt.Errorf("task '%s' condition references task '%s', which does not run in an earlier order group", t.Name, cond.task)
+		}
+	}
+	return nil
+}
+
+// shouldRun evaluates the condition of a task. A value condition is parsed before
+// its value is looked up, because the value may come from a model or a webhook. It
+// is false, for != too, when there is no value.
+func (w *Workflow) shouldRun(t *Task, taskStatuses map[string]string, tmplCtx *template.Context) bool {
+	if !isValueCondition(t.Condition) {
+		return w.evaluateCondition(t, taskStatuses)
+	}
+
+	var value string
+	cond, err := parseValueCondition(t.Condition)
+	if err == nil {
+		value, err = tmplCtx.Lookup(cond.expr)
+	}
+	if err != nil {
+		logger.Warn("condition cannot be evaluated and counts as false",
+			zap.String("task", t.Name), zap.String("condition", t.Condition), zap.Error(err))
+		return false
+	}
+	return (value == cond.literal) != cond.negate
 }
 
 // resolveOrder returns the execution order, deriving it from depends-on when no
@@ -907,7 +1046,7 @@ func (w *Workflow) Run(ctx context.Context) (results map[string]*providers.TaskR
 
 			// Evaluate condition
 			statusMu.Lock()
-			shouldRun := w.evaluateCondition(task, taskStatuses)
+			shouldRun := w.shouldRun(task, taskStatuses, tmplCtx)
 			statusMu.Unlock()
 			if !shouldRun {
 				logger.Info("task skipped: condition not met", zap.String("task", task.Name))

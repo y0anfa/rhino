@@ -153,3 +153,87 @@ func TestValidateTemplateRefs(t *testing.T) {
 		t.Errorf("expected 1 warning, got %v", warnings)
 	}
 }
+
+func TestResolve_TaskJSON(t *testing.T) {
+	ctx := NewContext("wf", "desc", "t1", "manual")
+	ctx.SetTaskResult("obj", &providers.TaskResult{Output: `
+		{
+			"severity": "high", "id": 12345678901234567890, "score": 1.50, "ok": true, "none": null,
+			"text": "a \"b\" <c> é\n{{workflow.name}}",
+			"z": { "b": [ 1, "<x>" ], "a": {} },
+			"items": [ { "name": "first" }, [ "x", "y" ] ],
+			"0": "zero key"
+		}
+	`})
+	ctx.SetTaskResult("arr", &providers.TaskResult{Output: `["a", "b"]`})
+	ctx.SetTaskResult("scalar", &providers.TaskResult{Output: `"high"`})
+	ctx.SetTaskResult("text", &providers.TaskResult{Output: "SECRET-OUTPUT"})
+	ctx.SetTaskResult("trailing", &providers.TaskResult{Output: `{"severity": "high"} SECRET-OUTPUT`})
+	ctx.SetTaskResult("empty", &providers.TaskResult{})
+	ctx.SetTaskResult("nil", nil)
+
+	for expr, want := range map[string]string{
+		"task.obj.json.severity":     "high",
+		"task.obj.json.id":           "12345678901234567890",
+		"task.obj.json.score":        "1.50",
+		"task.obj.json.ok":           "true",
+		"task.obj.json.none":         "",
+		"task.obj.json.text":         "a \"b\" <c> é\n{{workflow.name}}",
+		"task.obj.json.z":            `{"b":[1,"<x>"],"a":{}}`,
+		"task.obj.json.z.b":          `[1,"<x>"]`,
+		"task.obj.json.items.0.name": "first",
+		"task.obj.json.items.1.1":    "y",
+		"task.obj.json.0":            "zero key",
+		"task.arr.json.1":            "b",
+	} {
+		if got := ctx.Resolve("<{{ " + expr + " }}>"); got != "<"+want+">" {
+			t.Errorf("%s: expected %q, got %q", expr, want, got)
+		}
+		if got, err := ctx.Lookup(expr); err != nil || got != want {
+			t.Errorf("Lookup(%s): expected %q, got %q, %v", expr, want, got, err)
+		}
+	}
+
+	for _, expr := range []string{
+		"task.obj.json.missing",
+		"task.obj.json.severity.deeper",
+		"task.obj.json.none.deeper",
+		"task.obj.json.items.2",
+		"task.obj.json.items.-1",
+		"task.obj.json.items.name",
+		"task.obj.json.items.99999999999999999999999",
+		"task.obj.json.",
+		"task.obj.json",
+		"task.scalar.json.severity",
+		"task.text.json.severity",
+		"task.trailing.json.severity",
+		"task.empty.json.severity",
+		"task.nil.json.severity",
+		"task.ghost.json.severity",
+	} {
+		if got := ctx.Resolve("{{" + expr + "}}"); got != "{{"+expr+"}}" {
+			t.Errorf("%s: expected unchanged placeholder, got %q", expr, got)
+		}
+		if got, err := ctx.Lookup(expr); err == nil {
+			t.Errorf("Lookup(%s): expected an error, got %q", expr, got)
+		} else if strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), "high") {
+			t.Errorf("Lookup(%s): error contains the output: %v", expr, err)
+		}
+	}
+}
+
+func TestLookup_MissingMetadata(t *testing.T) {
+	ctx := NewContext("wf", "desc", "t1", "manual")
+	ctx.SetTaskResult("a", &providers.TaskResult{Metadata: map[string]string{"empty": ""}})
+
+	if got, err := ctx.Lookup("task.a.metadata.empty"); err != nil || got != "" {
+		t.Errorf("expected an empty value, got %q, %v", got, err)
+	}
+	if _, err := ctx.Lookup("task.a.metadata.missing"); err == nil {
+		t.Error("expected an error for a metadata key that is not set")
+	}
+	// Params keep resolving it to an empty text.
+	if got := ctx.Resolve("<{{task.a.metadata.missing}}>"); got != "<>" {
+		t.Errorf("expected '<>', got %q", got)
+	}
+}

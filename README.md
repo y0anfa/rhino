@@ -12,6 +12,7 @@ Rhino is a mini Airflow implementation in Go. It provides a simple way to define
 - Flexible configuration via YAML files and environment variables
 - Built-in providers: shell, http, file, slack, discord, email, workflow, approval, and llm
 - Per-task execution history with a CLI, TUI, and web dashboard
+- [MCP server](docs/mcp.md), so that AI assistants can discover and run workflows
 
 ## Quick Start
 
@@ -147,11 +148,41 @@ Tasks can be gated on the outcome of earlier tasks:
 condition: "{{task.build.status}} == success"   # also: != , and the literals always / never
 ```
 
+or on what they returned, or on an input:
+
+```yaml
+condition: "{{task.triage.json.severity}} == high"
+condition: '{{task.triage.json.team}} != "customer support"'
+condition: "{{task.fetch.metadata.status_code}} == 200"
+condition: "{{input.env}} == prod"
+```
+
+A condition is a single `==` or `!=` comparison. On the left is
+`{{task.NAME.status}}`, `{{task.NAME.output}}`, `{{task.NAME.metadata.KEY}}`,
+`{{task.NAME.json.PATH}}`, or `{{input.NAME}}`; on the right a literal, which needs
+quotes if it is empty or contains spaces, quotes, `==`, or `!=`. Values are compared
+as text, and case matters. Except for `status`, the task must run in an earlier
+order group.
+
+If there is no value, because the task failed or was skipped, its output is not
+JSON, or the path or metadata key does not exist, the condition is false **for both
+`==` and `!=`**, and a warning is logged. Text in a value is never read as part of
+the condition, so a model's answer cannot change what is compared.
+
 Params and notification messages can reference `{{task.NAME.output}}`,
-`{{task.NAME.metadata.KEY}}`, `{{env.VAR}}`, `{{secret.NAME}}`,
-`{{workflow.name}}`, `{{input.NAME}}`, `{{run.id}}`, and, in failure notifications,
-`{{workflow.error}}`. Shell tasks expose `exit_code` as metadata, and a failed
-command's stderr is included in the task error.
+`{{task.NAME.metadata.KEY}}`, `{{task.NAME.json.PATH}}`, `{{env.VAR}}`,
+`{{secret.NAME}}`, `{{workflow.name}}`, `{{input.NAME}}`, `{{run.id}}`, and, in
+failure notifications, `{{workflow.error}}`. Shell tasks expose `exit_code` as
+metadata, and a failed command's stderr is included in the task error.
+
+`{{task.NAME.json.PATH}}` reads the task output as JSON. `PATH` is a dot-separated
+list of object keys and array indexes, counted from 0, such as `items.0.name`.
+Strings, numbers, and booleans give their text, objects and arrays compact JSON, and
+`null` an empty text. A reference that cannot be resolved is left as it is.
+
+Do not put a model's answer in a shell command line, where it could run as code.
+Choose between fixed commands with conditions instead, as
+[workflows/llm-triage.yaml](workflows/llm-triage.yaml) does.
 
 The values of the secrets a run uses are replaced by `***` in its history (task
 output, errors, and inputs), its log lines, `{{workflow.error}}`, and the error it
@@ -258,6 +289,7 @@ respond with the `run_id` of the run they started.
 - `rhino validate <workflow>` - Validate a workflow without running it
 - `rhino history [run-id]` - Inspect execution history
 - `rhino dashboard` - Start the web dashboard and API
+- `rhino mcp` - Serve workflows to AI assistants over MCP (see [docs/mcp.md](docs/mcp.md))
 - `rhino new <workflow>` - Create a new workflow
 - `rhino delete <workflow>` - Delete a workflow
 
