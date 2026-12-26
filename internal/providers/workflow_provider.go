@@ -3,6 +3,8 @@ package providers
 import (
 	"context"
 	"fmt"
+
+	"github.com/y0anfa/rhino/internal/secrets"
 )
 
 // WorkflowExecutor is set by the models package to avoid import cycles.
@@ -70,7 +72,9 @@ func (p *WorkflowProvider) Run(ctx context.Context, args map[string]interface{})
 	}
 
 	if async {
-		go WorkflowExecutor(context.Background(), workflowName, inputs) //nolint:errcheck
+		// The child outlives this run, so it takes over nothing but the secrets to mask.
+		childCtx := secrets.WithMasker(context.Background(), secrets.MaskerFromContext(ctx))
+		go WorkflowExecutor(childCtx, workflowName, inputs) //nolint:errcheck
 		return &TaskResult{
 			Output:   fmt.Sprintf("workflow '%s' triggered asynchronously", workflowName),
 			Metadata: map[string]string{"workflow": workflowName, "async": "true"},

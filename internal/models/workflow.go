@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -352,7 +353,8 @@ func (w *Workflow) buildDAGOrder() ([][]string, error) {
 
 // newSecretResolver reads secrets from the encrypted store. The store is opened
 // on the first lookup, so workflows without secrets need no RHINO_SECRET_KEY.
-func newSecretResolver() template.SecretResolver {
+// Every value it returns is added to masker.
+func newSecretResolver(masker *secrets.Masker) template.SecretResolver {
 	openStore := sync.OnceValues(func() (*secrets.Store, error) {
 		return secrets.NewStore(secrets.DefaultStorePath(), "")
 	})
@@ -365,7 +367,24 @@ func newSecretResolver() template.SecretResolver {
 		if !ok {
 			return "", fmt.Errorf("secret '%s' not found: add it with 'rhino secret set %s'", name, name)
 		}
+		masker.Add(val)
 		return val, nil
+	}
+}
+
+// maskReferencedSecrets adds the secrets the workflow refers to up front, so that
+// what is recorded before the task using one starts is masked too. It has a
+// resolver of its own because a task may still change the store before then. A
+// secret that cannot be resolved is left to fail the task that needs it.
+func (w *Workflow) maskReferencedSecrets(masker *secrets.Masker) {
+	tmplCtx := &template.Context{SecretResolver: newSecretResolver(masker)}
+	for _, t := range w.Tasks {
+		_, _ = template.ResolveParams(t.Params, tmplCtx)
+	}
+	if w.Notifications != nil {
+		for _, ch := range slices.Concat(w.Notifications.OnSuccess, w.Notifications.OnFailure) {
+			_, _ = template.ResolveParams(ch.Params, tmplCtx)
+		}
 	}
 }
 
@@ -376,7 +395,7 @@ const notificationTimeout = 30 * time.Second
 // sendNotifications delivers on-success / on-failure channels. Params are
 // resolved against the run's template context, so they can reference task
 // outputs, {{run.id}}, and {{workflow.error}}.
-func (w *Workflow) sendNotifications(runErr error, tmplCtx *template.Context) {
+func (w *Workflow) sendNotifications(runErr error, tmplCtx *template.Context, masker *secrets.Masker) {
 	if w.Notifications == nil {
 		return
 	}
@@ -399,16 +418,16 @@ func (w *Workflow) sendNotifications(runErr error, tmplCtx *template.Context) {
 		resolvedParams, err := template.ResolveParams(ch.Params, tmplCtx)
 		if err != nil {
 			logger.Error("notification not sent: failed to resolve params",
-				zap.String("provider", ch.Provider), zap.Error(err))
+				zap.String("provider", ch.Provider), zap.Error(masker.MaskError(err)))
 			continue
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), notificationTimeout)
+		ctx, cancel := context.WithTimeout(secrets.WithMasker(context.Background(), masker), notificationTimeout)
 		_, err = provider.Run(ctx, resolvedParams)
 		cancel()
 		if err != nil {
 			logger.Error("notification failed",
-				zap.String("provider", ch.Provider), zap.Error(err))
+				zap.String("provider", ch.Provider), zap.Error(masker.MaskError(err)))
 		}
 	}
 }
@@ -678,9 +697,11 @@ func (w *Workflow) truncateOutput(res *providers.TaskResult) {
 }
 
 // taskOutcome is what a single task attempt sequence produced, used both for
-// the in-memory results and the persisted execution record.
+// the in-memory results and the persisted execution record. The result keeps its
+// secrets, for the tasks that use it; recorded and err are masked.
 type taskOutcome struct {
 	result   *providers.TaskResult
+	recorded string
 	err      error
 	attempts int
 	started  time.Time
@@ -692,6 +713,7 @@ func (w *Workflow) runTask(ctx context.Context, t *Task, maxTries int, timeout t
 	out.started = time.Now()
 	// Named result: the deferred stamp must land on the value being returned.
 	defer func() { out.finished = time.Now() }()
+	masker := secrets.MaskerFromContext(ctx)
 
 	for try := 0; try < maxTries; try++ {
 		if try > 0 {
@@ -726,7 +748,7 @@ func (w *Workflow) runTask(ctx context.Context, t *Task, maxTries int, timeout t
 			out.err = taskCtx.Err()
 			logger.Error("task execution failed: timeout reached", zap.String("task", t.Name), zap.Error(out.err))
 		case tr := <-ch:
-			out.err = tr.err
+			out.err = masker.MaskError(tr.err)
 			out.result = tr.result
 		}
 		cancel()
@@ -745,13 +767,22 @@ func (w *Workflow) runTask(ctx context.Context, t *Task, maxTries int, timeout t
 	return out
 }
 
-func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, error) {
-	results := make(map[string]*providers.TaskResult)
+func (w *Workflow) Run(ctx context.Context) (results map[string]*providers.TaskResult, err error) {
+	// A child workflow shares its parent's masker: the parent's secrets reach it
+	// as inputs, and its own can come back in its output.
+	masker := secrets.MaskerFromContext(ctx)
+	if masker == nil {
+		masker = &secrets.Masker{}
+		ctx = secrets.WithMasker(ctx, masker)
+	}
+	defer func() { err = masker.MaskError(err) }()
+
+	results = make(map[string]*providers.TaskResult)
 	var resultsMu sync.Mutex
 	taskStatuses := make(map[string]string)
 	var statusMu sync.Mutex
 	tmplCtx := template.NewContext(w.Name, w.Description, w.Trigger.Name, string(w.Trigger.Type))
-	tmplCtx.SecretResolver = newSecretResolver()
+	tmplCtx.SecretResolver = newSecretResolver(masker)
 
 	order, orderErr := w.resolveOrder()
 	if orderErr != nil {
@@ -769,6 +800,8 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 		return results, err
 	}
 	defer release()
+
+	w.maskReferencedSecrets(masker)
 
 	runID := runIDFromContext(ctx)
 	if runID == "" {
@@ -788,7 +821,7 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 			WorkflowYAML: string(yamlBytes),
 			Status:       store.RunStatusRunning,
 			TriggerType:  string(w.Trigger.Type),
-			Inputs:       inputs,
+			Inputs:       masker.MaskValues(inputs),
 			StartedAt:    time.Now(),
 		}
 		if err := s.SaveRun(runRecord); err != nil {
@@ -818,9 +851,7 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 		if out.attempts > 0 {
 			exec.Retries = out.attempts - 1
 		}
-		if out.result != nil {
-			exec.Output = out.result.Output
-		}
+		exec.Output = out.recorded
 		if out.err != nil {
 			exec.Error = out.err.Error()
 		}
@@ -830,6 +861,7 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 	}
 
 	finishRun := func(runErr error) {
+		runErr = masker.MaskError(runErr)
 		if runRecord != nil {
 			if s := store.Global(); s != nil {
 				runRecord.CompletedAt = time.Now()
@@ -845,7 +877,7 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 			}
 		}
 
-		w.sendNotifications(runErr, tmplCtx)
+		w.sendNotifications(runErr, tmplCtx, masker)
 	}
 
 	for _, group := range order {
@@ -905,13 +937,19 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 				if err != nil {
 					// Retrying cannot help, so the task fails without an attempt.
 					now := time.Now()
-					out = taskOutcome{err: err, started: now, finished: now}
+					out = taskOutcome{err: masker.MaskError(err), started: now, finished: now}
 				} else {
 					out = w.runTask(ctx, t, maxTries, timeout, resolvedParams)
 				}
 
 				status := store.TaskStatusSuccess
 				if out.err == nil {
+					if out.result != nil {
+						// Masked before truncating: the cut could leave part of a secret.
+						rec := &providers.TaskResult{Output: masker.Mask(out.result.Output)}
+						w.truncateOutput(rec)
+						out.recorded = rec.Output
+					}
 					w.truncateOutput(out.result)
 					resultsMu.Lock()
 					results[t.Name] = out.result
