@@ -13,7 +13,9 @@ import (
 
 var templateRegex = regexp.MustCompile(`\{\{([^}]+)\}\}`)
 
-type SecretResolver func(name string) (string, bool)
+// SecretResolver looks up a secret by name. Its error is shown to the user, so it
+// must name the secret and never contain a value.
+type SecretResolver func(name string) (string, error)
 
 // Context is safe for concurrent use: a workflow shares one context across tasks
 // that run in parallel, so results are written while siblings resolve their params.
@@ -72,14 +74,42 @@ func (c *Context) taskResult(taskName string) (*providers.TaskResult, bool) {
 	return result, ok
 }
 
+// Resolve expands the template expressions in input. Expressions that cannot be
+// resolved, secrets included, are left as they are.
 func (c *Context) Resolve(input string) string {
-	return templateRegex.ReplaceAllStringFunc(input, func(match string) string {
+	resolved, _ := c.resolveString(input)
+	return resolved
+}
+
+// resolveString expands input in a single pass, so expressions inside a resolved
+// value are not expanded. It reports the first secret that cannot be resolved.
+func (c *Context) resolveString(input string) (string, error) {
+	var secretErr error
+	resolved := templateRegex.ReplaceAllStringFunc(input, func(match string) string {
 		expr := strings.TrimSpace(match[2 : len(match)-2])
+		if name, ok := strings.CutPrefix(expr, "secret."); ok {
+			val, err := c.resolveSecret(name)
+			if err != nil {
+				if secretErr == nil {
+					secretErr = err
+				}
+				return match
+			}
+			return val
+		}
 		if val, ok := c.resolve(expr); ok {
 			return val
 		}
 		return match
 	})
+	return resolved, secretErr
+}
+
+func (c *Context) resolveSecret(name string) (string, error) {
+	if c.SecretResolver == nil {
+		return "", fmt.Errorf("cannot resolve secret '%s': no secret store configured", name)
+	}
+	return c.SecretResolver(name)
 }
 
 func (c *Context) resolve(expr string) (string, bool) {
@@ -115,15 +145,6 @@ func (c *Context) resolve(expr string) (string, bool) {
 		return time.Now().UTC().Format(time.RFC3339), true
 	case expr == "date":
 		return time.Now().UTC().Format("2006-01-02"), true
-
-	case strings.HasPrefix(expr, "secret."):
-		key := expr[7:]
-		if c.SecretResolver != nil {
-			if val, ok := c.SecretResolver(key); ok {
-				return val, true
-			}
-		}
-		return "", false
 	}
 
 	return "", false
@@ -157,32 +178,39 @@ func (c *Context) resolveTaskExpr(expr string) (string, bool) {
 	return "", false
 }
 
-func ResolveParams(params map[string]interface{}, ctx *Context) map[string]interface{} {
+// ResolveParams returns a copy of params with template expressions expanded. It
+// fails when a referenced secret cannot be resolved, so that a provider never
+// receives the placeholder in place of the credential.
+func ResolveParams(params map[string]interface{}, ctx *Context) (map[string]interface{}, error) {
 	resolved := make(map[string]interface{}, len(params))
 	for k, v := range params {
-		resolved[k] = resolveValue(v, ctx)
+		val, err := resolveValue(v, ctx)
+		if err != nil {
+			return nil, err
+		}
+		resolved[k] = val
 	}
-	return resolved
+	return resolved, nil
 }
 
-func resolveValue(v interface{}, ctx *Context) interface{} {
+func resolveValue(v interface{}, ctx *Context) (interface{}, error) {
 	switch val := v.(type) {
 	case string:
-		return ctx.Resolve(val)
+		return ctx.resolveString(val)
 	case []interface{}:
 		result := make([]interface{}, len(val))
 		for i, item := range val {
-			result[i] = resolveValue(item, ctx)
+			resolved, err := resolveValue(item, ctx)
+			if err != nil {
+				return nil, err
+			}
+			result[i] = resolved
 		}
-		return result
+		return result, nil
 	case map[string]interface{}:
-		result := make(map[string]interface{}, len(val))
-		for k, item := range val {
-			result[k] = resolveValue(item, ctx)
-		}
-		return result
+		return ResolveParams(val, ctx)
 	default:
-		return v
+		return v, nil
 	}
 }
 

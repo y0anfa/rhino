@@ -19,6 +19,7 @@ import (
 	"github.com/y0anfa/rhino/internal/config"
 	"github.com/y0anfa/rhino/internal/logger"
 	"github.com/y0anfa/rhino/internal/providers"
+	"github.com/y0anfa/rhino/internal/secrets"
 	"github.com/y0anfa/rhino/internal/store"
 	"github.com/y0anfa/rhino/internal/template"
 	"go.uber.org/zap"
@@ -349,6 +350,25 @@ func (w *Workflow) buildDAGOrder() ([][]string, error) {
 	return order, nil
 }
 
+// newSecretResolver reads secrets from the encrypted store. The store is opened
+// on the first lookup, so workflows without secrets need no RHINO_SECRET_KEY.
+func newSecretResolver() template.SecretResolver {
+	openStore := sync.OnceValues(func() (*secrets.Store, error) {
+		return secrets.NewStore(secrets.DefaultStorePath(), "")
+	})
+	return func(name string) (string, error) {
+		s, err := openStore()
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve secret '%s': check that %s is set to the key the secrets were saved with: %w", name, secrets.EnvSecretKey, err)
+		}
+		val, ok := s.Get(name)
+		if !ok {
+			return "", fmt.Errorf("secret '%s' not found: add it with 'rhino secret set %s'", name, name)
+		}
+		return val, nil
+	}
+}
+
 // notificationTimeout bounds each notification delivery so a hung channel
 // cannot keep a finished run alive indefinitely.
 const notificationTimeout = 30 * time.Second
@@ -376,7 +396,12 @@ func (w *Workflow) sendNotifications(runErr error, tmplCtx *template.Context) {
 				zap.String("provider", ch.Provider), zap.Error(err))
 			continue
 		}
-		resolvedParams := template.ResolveParams(ch.Params, tmplCtx)
+		resolvedParams, err := template.ResolveParams(ch.Params, tmplCtx)
+		if err != nil {
+			logger.Error("notification not sent: failed to resolve params",
+				zap.String("provider", ch.Provider), zap.Error(err))
+			continue
+		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), notificationTimeout)
 		_, err = provider.Run(ctx, resolvedParams)
@@ -726,6 +751,7 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 	taskStatuses := make(map[string]string)
 	var statusMu sync.Mutex
 	tmplCtx := template.NewContext(w.Name, w.Description, w.Trigger.Name, string(w.Trigger.Type))
+	tmplCtx.SecretResolver = newSecretResolver()
 
 	order, orderErr := w.resolveOrder()
 	if orderErr != nil {
@@ -874,9 +900,15 @@ func (w *Workflow) Run(ctx context.Context) (map[string]*providers.TaskResult, e
 				defer wg.Done()
 
 				// Resolve template expressions in params
-				resolvedParams := template.ResolveParams(t.Params, tmplCtx)
-
-				out := w.runTask(ctx, t, maxTries, timeout, resolvedParams)
+				var out taskOutcome
+				resolvedParams, err := template.ResolveParams(t.Params, tmplCtx)
+				if err != nil {
+					// Retrying cannot help, so the task fails without an attempt.
+					now := time.Now()
+					out = taskOutcome{err: err, started: now, finished: now}
+				} else {
+					out = w.runTask(ctx, t, maxTries, timeout, resolvedParams)
+				}
 
 				status := store.TaskStatusSuccess
 				if out.err == nil {

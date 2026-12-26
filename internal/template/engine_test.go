@@ -93,7 +93,10 @@ func TestResolveParams(t *testing.T) {
 		"list": []interface{}{"{{workflow.name}}", "literal"},
 		"num":  42,
 	}
-	resolved := ResolveParams(params, ctx)
+	resolved, err := ResolveParams(params, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if resolved["key"] != "val" {
 		t.Errorf("expected 'val', got '%v'", resolved["key"])
@@ -107,6 +110,31 @@ func TestResolveParams(t *testing.T) {
 	}
 	if resolved["num"] != 42 {
 		t.Errorf("expected 42, got '%v'", resolved["num"])
+	}
+}
+
+func TestResolveParams_Secrets(t *testing.T) {
+	ctx := NewContext("wf", "desc", "t1", "manual")
+	params := map[string]interface{}{
+		"headers": map[string]interface{}{"Authorization": "Bearer {{ secret.token }}"},
+		"args":    []interface{}{"{{secret.token}}"},
+	}
+
+	if _, err := ResolveParams(params, ctx); err == nil || !strings.Contains(err.Error(), "'token'") {
+		t.Errorf("expected an error naming the secret without a resolver, got %v", err)
+	}
+
+	// The value itself looks like a template and must come out untouched.
+	ctx.SecretResolver = func(name string) (string, error) { return "{{workflow.name}}", nil }
+	resolved, err := ResolveParams(params, ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolved["headers"].(map[string]interface{})["Authorization"]; got != "Bearer {{workflow.name}}" {
+		t.Errorf("unexpected header: %v", got)
+	}
+	if got := resolved["args"].([]interface{})[0]; got != "{{workflow.name}}" {
+		t.Errorf("unexpected arg: %v", got)
 	}
 }
 
