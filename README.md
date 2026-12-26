@@ -10,7 +10,7 @@ Rhino is a mini Airflow implementation in Go. It provides a simple way to define
 - Control the order of task execution within a workflow
 - Support for triggers (multiple workflows on single port)
 - Flexible configuration via YAML files and environment variables
-- Built-in providers: shell, http, file, slack, discord, email, workflow, and approval
+- Built-in providers: shell, http, file, slack, discord, email, workflow, approval, and llm
 - Per-task execution history with a CLI, TUI, and web dashboard
 
 ## Quick Start
@@ -152,6 +152,51 @@ Params and notification messages can reference `{{task.NAME.output}}`,
 `{{workflow.name}}`, `{{input.NAME}}`, `{{run.id}}`, and, in failure notifications,
 `{{workflow.error}}`. Shell tasks expose `exit_code` as metadata, and a failed
 command's stderr is included in the task error.
+
+## Calling a language model
+
+The `llm` provider sends one prompt to a model and returns the answer as the
+task output:
+
+```yaml
+tasks:
+  - name: summarise
+    provider: llm
+    timeout: "2m"             # model calls are slow; the workflow timeout is often too short
+    params:
+        api: anthropic        # reads ANTHROPIC_API_KEY from the environment
+        model: claude-haiku-5-5
+        prompt: "Summarise in three sentences:\n\n{{task.read.output}}"
+```
+
+With `api: openai` and a `base-url`, it also talks to compatible servers such as
+a local Ollama, where no key is needed:
+
+```yaml
+    params:
+        api: openai
+        base-url: "http://localhost:11434/v1"
+        model: gpt-oss:20b
+        json: true
+        prompt: "List the services mentioned here as a JSON array of names: {{task.read.output}}"
+```
+
+| Param | Description |
+|-------|-------------|
+| `api` | Required. `anthropic` (Messages API) or `openai` (Chat Completions) |
+| `model` | Required. Model name, passed on as is |
+| `prompt` | Required. The user message |
+| `system` | System prompt |
+| `max-tokens` | Limit on output tokens, including the model's thinking. Default: 8192 for `anthropic`, the server's own for `openai` (sent as `max_completion_tokens`) |
+| `temperature` | Sent only when set. Current Claude and some OpenAI models reject it |
+| `base-url` | Replaces `https://api.anthropic.com` (`/v1/messages` is appended) or `https://api.openai.com/v1` (`/chat/completions` is appended) |
+| `api-key` | Default: `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` from the environment. Required unless `base-url` is set; a key that is set is also sent to a custom `base-url` |
+| `json` | When `true`, ask for JSON only, remove a surrounding code fence, and fail the task if the answer is not valid JSON, so that it is retried |
+
+The metadata holds `model`, `input_tokens`, `output_tokens`, and `stop_reason`.
+An empty answer or a refusal fails the task, and so does a JSON answer cut off by
+the token limit. A text answer that was cut off is returned as is, with
+`stop_reason` set to `max_tokens` (`anthropic`) or `length` (`openai`).
 
 ## Execution history
 
